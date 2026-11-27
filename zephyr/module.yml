@@ -1,0 +1,6 @@
+name: zmk-feature-pointer-accel
+build:
+  cmake: .
+  kconfig: Kconfig
+  settings:
+    dts_root: .

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+description: |
+  Pointer acceleration. Every REL_X/REL_Y value is multiplied by a factor that
+  depends on the current pointer speed (counts per second, measured on the
+  values this processor receives):
+    speed <= speed-low   -> min-percent
+    speed >= speed-high  -> max-percent
+    in between           -> smooth (smoothstep) interpolation
+  Other event codes (e.g. wheel) pass through untouched. Values below are the
+  defaults; with CONFIG_ZMK_POINTER_ACCEL_SETTINGS they can be changed at
+  runtime (only one instance may exist in that case).
+
+compatible: "zmk,input-processor-pointer-accel"
+
+include: ip_zero_param.yaml
+
+properties:
+  min-percent:
+    type: int
+    default: 100
+  max-percent:
+    type: int
+    default: 200
+  speed-low:
+    type: int
+    default: 400
+  speed-high:
+    type: int
+    default: 3000
+  start-disabled:
+    type: boolean

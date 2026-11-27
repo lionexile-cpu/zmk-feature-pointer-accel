@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+
+config ZMK_POINTER_ACCEL
+    bool "Pointer acceleration input processor"
+    default y
+    depends on DT_HAS_ZMK_INPUT_PROCESSOR_POINTER_ACCEL_ENABLED
+    help
+      Input processor "zmk,input-processor-pointer-accel": scales REL_X/REL_Y
+      by a factor that grows with pointer speed (slow = precise, fast = far).
+
+config ZMK_POINTER_ACCEL_SETTINGS
+    bool "Persist acceleration parameters and expose them via custom settings (DYA Studio)"
+    depends on ZMK_POINTER_ACCEL
+    select SETTINGS
+    select ZMK_CUSTOM_SETTINGS
+    help
+      Registers the acceleration parameters as zmk-feature-custom-settings
+      entries (subsystem "ptr_accel"). Values persist across reboot and show
+      up in DYA Studio's Advanced Settings when
+      CONFIG_ZMK_CUSTOM_SETTINGS_STUDIO_RPC is enabled.

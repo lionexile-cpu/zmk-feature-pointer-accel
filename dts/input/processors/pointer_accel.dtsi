@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: MIT */
+/ {
+    /omit-if-no-ref/ zip_pointer_accel: zip_pointer_accel {
+        compatible = "zmk,input-processor-pointer-accel";
+        #input-processor-cells = <0>;
+    };
+};
