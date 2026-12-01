@@ -18,19 +18,28 @@
  * a report is used for the next report, which at sensor report rates is a few
  * milliseconds of lag and keeps X and Y of a report scaled identically.
  * Fractional output is carried over per axis so slow movement is not lost.
+ *
+ * Scroll (REL_WHEEL/REL_HWHEEL, e.g. produced by a scroll layer earlier in the
+ * chain) gets its own acceleration curve (scroll-* properties) and optional
+ * inertia: when the ball stops after a fast flick, scrolling keeps going and
+ * slows down smoothly. Touching the ball again or pressing any key stops it.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_pointer_accel
 
 #include <math.h>
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/kernel.h>
 #include <zephyr/input/input.h>
 #include <zephyr/logging/log.h>
 #include <drivers/input_processor.h>
+#include <zmk/event_manager.h>
+#include <zmk/events/position_state_changed.h>
+#include <zmk/hid.h>
+#include <zmk/endpoints.h>
 
 #if IS_ENABLED(CONFIG_ZMK_POINTER_ACCEL_SETTINGS)
-#include <zmk/event_manager.h>
 #include <cormoran/zmk/custom_settings.h>
 #if IS_ENABLED(CONFIG_ZMK_STUDIO_RPC)
 #include <zmk/studio/custom.h>
@@ -48,6 +57,14 @@ BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) == 1,
 
 /* A gap longer than this between reports starts a new movement. */
 #define ACCEL_IDLE_RESET_MS 100
+/* No scroll report for this long = the ball has stopped (inertia may start). */
+#define SCROLL_RELEASE_MS 40
+/* Inertia looks at the fastest scroll within this window before the stop. */
+#define SCROLL_PEAK_WINDOW_MS 120
+#define SCROLL_COAST_TICK_MS 15
+#define SCROLL_COAST_MAX_MS 4000
+/* Coasting ends below this speed (output units/s, 16 units = 1 wheel notch). */
+#define SCROLL_COAST_STOP_SPEED 24.0f
 
 struct accel_params {
     bool enabled;
@@ -55,6 +72,15 @@ struct accel_params {
     int32_t max_percent;
     int32_t speed_low;
     int32_t speed_high;
+    bool scroll_enabled;
+    int32_t scroll_min_percent;
+    int32_t scroll_max_percent;
+    int32_t scroll_speed_low;
+    int32_t scroll_speed_high;
+    /* Inertia: speed kept per 100 ms while coasting (%); 0 disables. */
+    int32_t scroll_inertia;
+    /* Inertia only starts after a scroll at least this fast (units/s, input side). */
+    int32_t scroll_inertia_speed;
 };
 
 struct accel_config {
@@ -68,24 +94,200 @@ struct accel_data {
     float rem_x, rem_y; /* fractional carry */
     int32_t report_dx, report_dy;
     int64_t last_report_ms;
+
+    /* Scroll */
+    float scroll_factor;
+    float scroll_speed; /* smoothed input speed, units/s */
+    float rem_w, rem_h;
+    int32_t report_dw, report_dh;     /* input of the current report */
+    int32_t report_out_w, report_out_h; /* output of the current report */
+    int64_t last_scroll_ms;
+    float vel_w, vel_h;   /* smoothed output velocity, units/s */
+    float peak_speed;     /* fastest input speed within the peak window */
+    float peak_vel_w, peak_vel_h;
+    int64_t peak_ms;
+    /* Coasting state (system work queue) */
+    bool coasting;
+    float coast_w, coast_h;
+    float coast_rem_w, coast_rem_h;
+    int64_t coast_start_ms, coast_last_ms;
+    struct k_work_delayable coast_work;
 };
 
-static float accel_factor(const struct accel_params *p, float speed) {
-    float lo = (float)p->min_percent / 100.0f;
-    float hi = (float)p->max_percent / 100.0f;
+static float curve_factor(int32_t min_percent, int32_t max_percent, int32_t speed_low,
+                          int32_t speed_high, float speed) {
+    float lo = (float)min_percent / 100.0f;
+    float hi = (float)max_percent / 100.0f;
 
-    if (p->speed_high <= p->speed_low) {
-        return speed >= (float)p->speed_low ? hi : lo;
+    if (speed_high <= speed_low) {
+        return speed >= (float)speed_low ? hi : lo;
     }
-    if (speed <= (float)p->speed_low) {
+    if (speed <= (float)speed_low) {
         return lo;
     }
-    if (speed >= (float)p->speed_high) {
+    if (speed >= (float)speed_high) {
         return hi;
     }
-    float t = (speed - (float)p->speed_low) / (float)(p->speed_high - p->speed_low);
+    float t = (speed - (float)speed_low) / (float)(speed_high - speed_low);
     t = t * t * (3.0f - 2.0f * t);
     return lo + (hi - lo) * t;
+}
+
+static float accel_factor(const struct accel_params *p, float speed) {
+    return curve_factor(p->min_percent, p->max_percent, p->speed_low, p->speed_high, speed);
+}
+
+static float scroll_factor(const struct accel_params *p, float speed) {
+    if (!p->scroll_enabled) {
+        return 1.0f;
+    }
+    return curve_factor(p->scroll_min_percent, p->scroll_max_percent, p->scroll_speed_low,
+                        p->scroll_speed_high, speed);
+}
+
+/* Only one instance can coast (the HID report is global anyway). */
+static struct accel_data *coast_owner;
+
+static void scroll_stop_coasting(struct accel_data *data) {
+    data->coasting = false;
+    k_work_cancel_delayable(&data->coast_work);
+}
+
+static void scroll_emit(int16_t h, int16_t w) {
+    zmk_hid_mouse_scroll_set(h, w);
+    zmk_endpoint_send_mouse_report();
+    zmk_hid_mouse_scroll_set(0, 0);
+}
+
+static void scroll_coast_work_cb(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct accel_data *data = CONTAINER_OF(dwork, struct accel_data, coast_work);
+    int64_t now = k_uptime_get();
+
+    if (!data->coasting) {
+        /* Release check: the ball stopped. Coast if it was a fast flick. */
+        if (now - data->last_scroll_ms < SCROLL_RELEASE_MS) {
+            k_work_reschedule(&data->coast_work,
+                              K_MSEC(SCROLL_RELEASE_MS - (now - data->last_scroll_ms)));
+            return;
+        }
+        if (data->params.scroll_inertia <= 0 ||
+            now - data->peak_ms > SCROLL_PEAK_WINDOW_MS + SCROLL_RELEASE_MS ||
+            data->peak_speed < (float)data->params.scroll_inertia_speed) {
+            return;
+        }
+        data->coasting = true;
+        data->coast_w = data->peak_vel_w;
+        data->coast_h = data->peak_vel_h;
+        data->coast_rem_w = data->coast_rem_h = 0.0f;
+        data->coast_start_ms = data->coast_last_ms = now;
+        coast_owner = data;
+        k_work_reschedule(&data->coast_work, K_MSEC(SCROLL_COAST_TICK_MS));
+        return;
+    }
+
+    int64_t dt_ms = now - data->coast_last_ms;
+    if (dt_ms < 1) {
+        dt_ms = 1;
+    }
+    data->coast_last_ms = now;
+    float keep = powf((float)data->params.scroll_inertia / 100.0f, (float)dt_ms / 100.0f);
+    data->coast_w *= keep;
+    data->coast_h *= keep;
+
+    float sw = data->coast_w * (float)dt_ms / 1000.0f + data->coast_rem_w;
+    float sh = data->coast_h * (float)dt_ms / 1000.0f + data->coast_rem_h;
+    int32_t ow = (int32_t)sw;
+    int32_t oh = (int32_t)sh;
+    data->coast_rem_w = sw - (float)ow;
+    data->coast_rem_h = sh - (float)oh;
+    if (ow != 0 || oh != 0) {
+        scroll_emit((int16_t)CLAMP(oh, INT16_MIN, INT16_MAX),
+                    (int16_t)CLAMP(ow, INT16_MIN, INT16_MAX));
+    }
+
+    if (sqrtf(data->coast_w * data->coast_w + data->coast_h * data->coast_h) <
+            SCROLL_COAST_STOP_SPEED ||
+        now - data->coast_start_ms > SCROLL_COAST_MAX_MS) {
+        data->coasting = false;
+        return;
+    }
+    k_work_reschedule(&data->coast_work, K_MSEC(SCROLL_COAST_TICK_MS));
+}
+
+/* Any key press stops coasting (releasing a key, e.g. the scroll-layer key, does not). */
+static int scroll_coast_key_listener(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+    if (ev && ev->state && coast_owner && coast_owner->coasting) {
+        scroll_stop_coasting(coast_owner);
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(pointer_accel_scroll_coast, scroll_coast_key_listener);
+ZMK_SUBSCRIPTION(pointer_accel_scroll_coast, zmk_position_state_changed);
+
+static int scroll_handle_event(struct accel_data *data, struct input_event *event) {
+    int64_t now = k_uptime_get();
+
+    /* The ball moved again: stop coasting and track it normally. */
+    if (data->coasting) {
+        scroll_stop_coasting(data);
+    }
+
+    if (now - data->last_scroll_ms > ACCEL_IDLE_RESET_MS) {
+        data->scroll_speed = 0.0f;
+        data->scroll_factor = scroll_factor(&data->params, 0.0f);
+        data->rem_w = data->rem_h = 0.0f;
+        data->report_dw = data->report_dh = 0;
+        data->report_out_w = data->report_out_h = 0;
+        data->vel_w = data->vel_h = 0.0f;
+        data->peak_speed = 0.0f;
+        data->last_scroll_ms = now;
+    }
+
+    bool vertical = event->code == INPUT_REL_WHEEL;
+    float *rem = vertical ? &data->rem_w : &data->rem_h;
+    int32_t in = event->value;
+    float scaled = (float)in * data->scroll_factor + *rem;
+    int32_t out = (int32_t)scaled;
+    *rem = scaled - (float)out;
+    out = CLAMP(out, INT16_MIN, INT16_MAX);
+    event->value = out;
+    if (vertical) {
+        data->report_dw += in;
+        data->report_out_w += out;
+    } else {
+        data->report_dh += in;
+        data->report_out_h += out;
+    }
+
+    if (event->sync) {
+        int64_t dt = now - data->last_scroll_ms;
+        if (dt < 1) {
+            dt = 1;
+        }
+        float dist = sqrtf((float)data->report_dw * (float)data->report_dw +
+                           (float)data->report_dh * (float)data->report_dh);
+        float inst = dist * 1000.0f / (float)dt;
+        data->scroll_speed = data->scroll_speed * 0.4f + inst * 0.6f;
+        data->scroll_factor = scroll_factor(&data->params, data->scroll_speed);
+        data->vel_w = data->vel_w * 0.4f + (float)data->report_out_w * 1000.0f / (float)dt * 0.6f;
+        data->vel_h = data->vel_h * 0.4f + (float)data->report_out_h * 1000.0f / (float)dt * 0.6f;
+        if (data->scroll_speed >= data->peak_speed || now - data->peak_ms > SCROLL_PEAK_WINDOW_MS) {
+            data->peak_speed = data->scroll_speed;
+            data->peak_vel_w = data->vel_w;
+            data->peak_vel_h = data->vel_h;
+            data->peak_ms = now;
+        }
+        data->report_dw = data->report_dh = 0;
+        data->report_out_w = data->report_out_h = 0;
+        data->last_scroll_ms = now;
+        if (data->params.scroll_inertia > 0) {
+            k_work_reschedule(&data->coast_work, K_MSEC(SCROLL_RELEASE_MS));
+        }
+    }
+    return ZMK_INPUT_PROC_CONTINUE;
 }
 
 #if IS_ENABLED(CONFIG_ZMK_POINTER_ACCEL_SETTINGS)
@@ -97,9 +299,17 @@ static int accel_handle_event(const struct device *dev, struct input_event *even
                               struct zmk_input_processor_state *state) {
     struct accel_data *data = dev->data;
 
+    if (event->type == INPUT_EV_REL &&
+        (event->code == INPUT_REL_WHEEL || event->code == INPUT_REL_HWHEEL)) {
+        return scroll_handle_event(data, event);
+    }
     if (event->type != INPUT_EV_REL ||
         (event->code != INPUT_REL_X && event->code != INPUT_REL_Y)) {
         return ZMK_INPUT_PROC_CONTINUE;
+    }
+    /* Moving the pointer stops scroll coasting. */
+    if (data->coasting) {
+        scroll_stop_coasting(data);
     }
     if (!data->params.enabled) {
         return ZMK_INPUT_PROC_CONTINUE;
@@ -161,6 +371,8 @@ static int accel_init(const struct device *dev) {
 
     data->params = cfg->defaults;
     data->factor = accel_factor(&data->params, 0.0f);
+    data->scroll_factor = scroll_factor(&data->params, 0.0f);
+    k_work_init_delayable(&data->coast_work, scroll_coast_work_cb);
     return 0;
 }
 
@@ -211,6 +423,18 @@ ACCEL_DEFINE_INT(min_percent, DT_PROP(ACCEL_INST, min_percent), 10, 1000);
 ACCEL_DEFINE_INT(max_percent, DT_PROP(ACCEL_INST, max_percent), 10, 2000);
 ACCEL_DEFINE_INT(speed_low, DT_PROP(ACCEL_INST, speed_low), 0, 100000);
 ACCEL_DEFINE_INT(speed_high, DT_PROP(ACCEL_INST, speed_high), 0, 100000);
+ZMK_CUSTOM_SETTING_DEFINE(accel_setting_scroll_enabled, ACCEL_SUBSYSTEM_ID, "scroll_enabled",
+                          ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL,
+                          ZMK_CUSTOM_SETTING_VALUE_BOOL(!DT_PROP(ACCEL_INST, scroll_start_disabled)),
+                          ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
+                          ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
+                          ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE, ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
+ACCEL_DEFINE_INT(scroll_min_percent, DT_PROP(ACCEL_INST, scroll_min_percent), 10, 1000);
+ACCEL_DEFINE_INT(scroll_max_percent, DT_PROP(ACCEL_INST, scroll_max_percent), 10, 2000);
+ACCEL_DEFINE_INT(scroll_speed_low, DT_PROP(ACCEL_INST, scroll_speed_low), 0, 100000);
+ACCEL_DEFINE_INT(scroll_speed_high, DT_PROP(ACCEL_INST, scroll_speed_high), 0, 100000);
+ACCEL_DEFINE_INT(scroll_inertia, DT_PROP(ACCEL_INST, scroll_inertia), 0, 95);
+ACCEL_DEFINE_INT(scroll_inertia_speed, DT_PROP(ACCEL_INST, scroll_inertia_speed), 0, 100000);
 
 static struct accel_data *accel_instance_data;
 
@@ -232,11 +456,24 @@ static void accel_load_settings(struct accel_data *data) {
     accel_read_int(&accel_setting_max_percent, &p.max_percent);
     accel_read_int(&accel_setting_speed_low, &p.speed_low);
     accel_read_int(&accel_setting_speed_high, &p.speed_high);
+    if (zmk_custom_setting_get_bool(&accel_setting_scroll_enabled, &enabled) == 0) {
+        p.scroll_enabled = enabled;
+    }
+    accel_read_int(&accel_setting_scroll_min_percent, &p.scroll_min_percent);
+    accel_read_int(&accel_setting_scroll_max_percent, &p.scroll_max_percent);
+    accel_read_int(&accel_setting_scroll_speed_low, &p.scroll_speed_low);
+    accel_read_int(&accel_setting_scroll_speed_high, &p.scroll_speed_high);
+    accel_read_int(&accel_setting_scroll_inertia, &p.scroll_inertia);
+    accel_read_int(&accel_setting_scroll_inertia_speed, &p.scroll_inertia_speed);
 
     data->params = p;
     data->factor = accel_factor(&p, data->speed);
+    data->scroll_factor = scroll_factor(&p, data->scroll_speed);
     LOG_INF("pointer accel: enabled=%d %d%%..%d%% at %d..%d counts/s", p.enabled,
             p.min_percent, p.max_percent, p.speed_low, p.speed_high);
+    LOG_INF("scroll accel: enabled=%d %d%%..%d%% at %d..%d units/s, inertia %d%% from %d",
+            p.scroll_enabled, p.scroll_min_percent, p.scroll_max_percent, p.scroll_speed_low,
+            p.scroll_speed_high, p.scroll_inertia, p.scroll_inertia_speed);
 }
 
 static int accel_settings_listener(const zmk_event_t *eh) {
@@ -244,9 +481,8 @@ static int accel_settings_listener(const zmk_event_t *eh) {
         return ZMK_EV_EVENT_BUBBLE;
     }
     const struct zmk_custom_setting_changed *ev = as_zmk_custom_setting_changed(eh);
-    if (ev && ev->setting && ev->setting != &accel_setting_enabled &&
-        ev->setting != &accel_setting_min_percent && ev->setting != &accel_setting_max_percent &&
-        ev->setting != &accel_setting_speed_low && ev->setting != &accel_setting_speed_high) {
+    if (ev && ev->setting && ev->setting->custom_subsystem_id != NULL &&
+        strcmp(ev->setting->custom_subsystem_id, ACCEL_SUBSYSTEM_ID) != 0) {
         return ZMK_EV_EVENT_BUBBLE;
     }
     accel_load_settings(accel_instance_data);
@@ -272,6 +508,13 @@ ZMK_SUBSCRIPTION(pointer_accel_settings, zmk_custom_settings_initialized);
                 .max_percent = DT_INST_PROP(n, max_percent),                                       \
                 .speed_low = DT_INST_PROP(n, speed_low),                                           \
                 .speed_high = DT_INST_PROP(n, speed_high),                                         \
+                .scroll_enabled = !DT_INST_PROP(n, scroll_start_disabled),                         \
+                .scroll_min_percent = DT_INST_PROP(n, scroll_min_percent),                         \
+                .scroll_max_percent = DT_INST_PROP(n, scroll_max_percent),                         \
+                .scroll_speed_low = DT_INST_PROP(n, scroll_speed_low),                             \
+                .scroll_speed_high = DT_INST_PROP(n, scroll_speed_high),                           \
+                .scroll_inertia = DT_INST_PROP(n, scroll_inertia),                                 \
+                .scroll_inertia_speed = DT_INST_PROP(n, scroll_inertia_speed),                     \
             },                                                                                     \
     };                                                                                             \
     static int accel_init_##n(const struct device *dev) {                                          \

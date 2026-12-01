@@ -6,7 +6,8 @@ description: |
     speed <= speed-low   -> min-percent
     speed >= speed-high  -> max-percent
     in between           -> smooth (smoothstep) interpolation
-  Other event codes (e.g. wheel) pass through untouched. Values below are the
+  Wheel events (REL_WHEEL/REL_HWHEEL) use the separate scroll-* curve and can
+  keep coasting after a fast flick (scroll-inertia). Values below are the
   defaults; with CONFIG_ZMK_POINTER_ACCEL_SETTINGS they can be changed at
   runtime (only one instance may exist in that case).
 
@@ -29,3 +30,33 @@ properties:
     default: 3000
   start-disabled:
     type: boolean
+  scroll-start-disabled:
+    type: boolean
+    description: Start with scroll acceleration off (wheel values pass through).
+  scroll-min-percent:
+    type: int
+    default: 100
+    description: Scroll multiplier when scrolling slowly (%).
+  scroll-max-percent:
+    type: int
+    default: 100
+    description: Scroll multiplier when scrolling fast (%). 100 = no acceleration.
+  scroll-speed-low:
+    type: int
+    default: 150
+    description: Scroll speed (wheel units/s, input side) where acceleration starts.
+  scroll-speed-high:
+    type: int
+    default: 700
+    description: Scroll speed where scroll-max-percent is reached.
+  scroll-inertia:
+    type: int
+    default: 0
+    description: |
+      Inertia after a fast flick: percent of the scroll speed kept per 100 ms
+      while coasting (e.g. 55). 0 disables. Touching the ball or pressing any
+      key stops coasting.
+  scroll-inertia-speed:
+    type: int
+    default: 500
+    description: Coasting only starts if the scroll was at least this fast (units/s, input side).
