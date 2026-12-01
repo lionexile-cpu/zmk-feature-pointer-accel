@@ -14,7 +14,7 @@
  *   in between           -> smoothstep interpolation
  *
  * Speed is measured in counts/second on the values this processor receives,
- * once per input report (at the event carrying sync). The factor computed at
+ * as the distance travelled over the last 60 ms (updated at each report). The factor computed at
  * a report is used for the next report, which at sensor report rates is a few
  * milliseconds of lag and keeps X and Y of a report scaled identically.
  * Fractional output is carried over per axis so slow movement is not lost.
@@ -87,6 +87,63 @@ struct accel_config {
     struct accel_params defaults;
 };
 
+/*
+ * Speed over a sliding time window (SPEED_BUCKETS x SPEED_BUCKET_MS) instead of
+ * per report: report timing jitters (two reports 1 ms apart, a quantized 2 after
+ * a run of 0s...), and dividing one report's distance by its own tiny interval
+ * produced bogus speed spikes that kicked in full acceleration (and scroll
+ * inertia) while moving slowly.
+ */
+#define SPEED_BUCKET_MS 10
+#define SPEED_BUCKETS 6
+#define SPEED_WINDOW_MS (SPEED_BUCKET_MS * SPEED_BUCKETS)
+
+struct speed_window {
+    int64_t slot[SPEED_BUCKETS]; /* now / SPEED_BUCKET_MS of each bucket */
+    float dist[SPEED_BUCKETS];
+    float out_a[SPEED_BUCKETS]; /* signed output per axis (scroll velocity) */
+    float out_b[SPEED_BUCKETS];
+};
+
+static void speed_window_reset(struct speed_window *w) { memset(w, 0, sizeof(*w)); }
+
+static void speed_window_add(struct speed_window *w, int64_t now, float dist, float out_a,
+                             float out_b) {
+    int64_t slot = now / SPEED_BUCKET_MS;
+    int i = (int)(slot % SPEED_BUCKETS);
+    if (w->slot[i] != slot) {
+        w->slot[i] = slot;
+        w->dist[i] = 0.0f;
+        w->out_a[i] = 0.0f;
+        w->out_b[i] = 0.0f;
+    }
+    w->dist[i] += dist;
+    w->out_a[i] += out_a;
+    w->out_b[i] += out_b;
+}
+
+/* Per-second rates over the window; returns the speed (dist/s). */
+static float speed_window_rate(const struct speed_window *w, int64_t now, float *rate_a,
+                               float *rate_b) {
+    int64_t slot = now / SPEED_BUCKET_MS;
+    float d = 0.0f, a = 0.0f, b = 0.0f;
+    for (int i = 0; i < SPEED_BUCKETS; i++) {
+        if (w->slot[i] > slot - SPEED_BUCKETS && w->slot[i] <= slot) {
+            d += w->dist[i];
+            a += w->out_a[i];
+            b += w->out_b[i];
+        }
+    }
+    const float per_s = 1000.0f / (float)SPEED_WINDOW_MS;
+    if (rate_a) {
+        *rate_a = a * per_s;
+    }
+    if (rate_b) {
+        *rate_b = b * per_s;
+    }
+    return d * per_s;
+}
+
 struct accel_data {
     struct accel_params params;
     float factor;       /* factor applied to the current report */
@@ -94,6 +151,7 @@ struct accel_data {
     float rem_x, rem_y; /* fractional carry */
     int32_t report_dx, report_dy;
     int64_t last_report_ms;
+    struct speed_window pointer_window;
 
     /* Scroll */
     float scroll_factor;
@@ -102,7 +160,8 @@ struct accel_data {
     int32_t report_dw, report_dh;     /* input of the current report */
     int32_t report_out_w, report_out_h; /* output of the current report */
     int64_t last_scroll_ms;
-    float vel_w, vel_h;   /* smoothed output velocity, units/s */
+    struct speed_window scroll_window;
+    float vel_w, vel_h;   /* output velocity over the window, units/s */
     float peak_speed;     /* fastest input speed within the peak window */
     float peak_vel_w, peak_vel_h;
     int64_t peak_ms;
@@ -243,6 +302,7 @@ static int scroll_handle_event(struct accel_data *data, struct input_event *even
         data->report_out_w = data->report_out_h = 0;
         data->vel_w = data->vel_h = 0.0f;
         data->peak_speed = 0.0f;
+        speed_window_reset(&data->scroll_window);
         data->last_scroll_ms = now;
     }
 
@@ -263,17 +323,13 @@ static int scroll_handle_event(struct accel_data *data, struct input_event *even
     }
 
     if (event->sync) {
-        int64_t dt = now - data->last_scroll_ms;
-        if (dt < 1) {
-            dt = 1;
-        }
         float dist = sqrtf((float)data->report_dw * (float)data->report_dw +
                            (float)data->report_dh * (float)data->report_dh);
-        float inst = dist * 1000.0f / (float)dt;
-        data->scroll_speed = data->scroll_speed * 0.4f + inst * 0.6f;
+        speed_window_add(&data->scroll_window, now, dist, (float)data->report_out_w,
+                         (float)data->report_out_h);
+        data->scroll_speed =
+            speed_window_rate(&data->scroll_window, now, &data->vel_w, &data->vel_h);
         data->scroll_factor = scroll_factor(&data->params, data->scroll_speed);
-        data->vel_w = data->vel_w * 0.4f + (float)data->report_out_w * 1000.0f / (float)dt * 0.6f;
-        data->vel_h = data->vel_h * 0.4f + (float)data->report_out_h * 1000.0f / (float)dt * 0.6f;
         if (data->scroll_speed >= data->peak_speed || now - data->peak_ms > SCROLL_PEAK_WINDOW_MS) {
             data->peak_speed = data->scroll_speed;
             data->peak_vel_w = data->vel_w;
@@ -324,6 +380,7 @@ static int accel_handle_event(const struct device *dev, struct input_event *even
         data->rem_y = 0.0f;
         data->report_dx = 0;
         data->report_dy = 0;
+        speed_window_reset(&data->pointer_window);
         data->last_report_ms = now;
     }
 
@@ -343,15 +400,10 @@ static int accel_handle_event(const struct device *dev, struct input_event *even
     event->value = out;
 
     if (event->sync) {
-        int64_t dt = now - data->last_report_ms;
-        if (dt < 1) {
-            dt = 1;
-        }
         float dist = sqrtf((float)data->report_dx * (float)data->report_dx +
                            (float)data->report_dy * (float)data->report_dy);
-        float inst = dist * 1000.0f / (float)dt;
-        /* Light smoothing so single noisy reports do not jerk the factor. */
-        data->speed = data->speed * 0.4f + inst * 0.6f;
+        speed_window_add(&data->pointer_window, now, dist, 0.0f, 0.0f);
+        data->speed = speed_window_rate(&data->pointer_window, now, NULL, NULL);
         data->factor = accel_factor(&data->params, data->speed);
         data->report_dx = 0;
         data->report_dy = 0;
