@@ -50,3 +50,32 @@ REL_X / REL_Y 以外（ホイールなど）はそのまま通します。
 
 `speed_low` と `speed_high` の間は smoothstep で滑らかにつなぎます。
 実行時設定を有効にする場合、インスタンスは 1 つだけにしてください。
+
+## スクロールの加速と慣性
+
+スクロールレイヤー（`zmk,input-processor-runtime-input-processor` の xy-to-scroll など）を
+この processor より前に置くと、ホイール（REL_WHEEL / REL_HWHEEL）にも別の加速カーブが掛かります。
+さらに `scroll-inertia` を設定すると、素早く弾いてボールが止まった後もスクロールが続き、なめらかに減速します。
+ボールに触れる（動かす）か、どれかのキーを押すと止まります。
+
+```dts
+&zip_pointer_accel {
+    scroll-max-percent = <400>;     /* 速く回したときのスクロール倍率 (%) */
+    scroll-speed-low = <150>;       /* 加速が始まる速度 (ホイール単位/s) */
+    scroll-speed-high = <700>;      /* 最大倍率になる速度 */
+    scroll-inertia = <50>;          /* 慣性: 100ms ごとに残す速さ (%)。0 で無効 */
+    scroll-inertia-speed = <500>;   /* これより速く弾いたときだけ慣性 */
+};
+```
+
+| キー | 型 | 既定値 | 内容 |
+| --- | --- | --- | --- |
+| `scroll_enabled` | bool | true | スクロール加速の有効/無効 |
+| `scroll_min_percent` | 10–1000 | 100 | ゆっくり回したときの倍率 (%) |
+| `scroll_max_percent` | 10–2000 | 100 | 速く回したときの倍率 (%) |
+| `scroll_speed_low` | 0–100000 | 150 | 加速が始まる速度 |
+| `scroll_speed_high` | 0–100000 | 700 | 最大倍率になる速度 |
+| `scroll_inertia` | 0–95 | 0 | 慣性 (100ms ごとに残す速さ %)、0 で無効 |
+| `scroll_inertia_speed` | 0–100000 | 500 | 慣性が始まる最低速度 |
+
+速度の単位は、この processor に届いたホイール値の 1 秒あたりの量です（高解像度スクロールでは 16 = 1 ノッチ）。
